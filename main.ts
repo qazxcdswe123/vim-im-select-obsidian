@@ -23,7 +23,11 @@ SOFTWARE.
 */
 import { App, Plugin, PluginSettingTab, Setting, MarkdownView } from 'obsidian';
 
-import * as os from 'os';
+import { exec } from 'child_process';
+import { promisify } from 'util';
+
+const runCommand = promisify(exec);
+
 interface VimImPluginSettings {
 	defaultIM: string;
 	obtainCmd: string;
@@ -42,151 +46,88 @@ const DEFAULT_SETTINGS: VimImPluginSettings = {
 	windowsSwitchCmd: '',
 }
 
-function isEmpty(obj : any) {
-  return obj && typeof obj === "object" && Object.keys(obj).length === 0;
+type Mode = 'insert' | 'normal';
+type ModeListener = (event: { mode?: string }) => void;
+
+interface VimEditor {
+	state: { vim?: { insertMode: boolean } };
+	on(event: 'vim-mode-change', listener: ModeListener): void;
+	off(event: 'vim-mode-change', listener: ModeListener): void;
 }
 
 export default class VimImPlugin extends Plugin {
 	settings: VimImPluginSettings;
 	private currentInsertIM = '';
-	private previousMode = '';
-	private isWinPlatform = false;
+	private previousMode?: Mode;
+	private editor?: VimEditor;
+	private pending = Promise.resolve();
+	private unloaded = false;
 
 	async onload() {
 		await this.loadSettings();
-
-		// when open a file, to initialize current
-		// editor type CodeMirror5 or CodeMirror6
-		this.app.workspace.on('active-leaf-change', async () => {
-			const view = this.getActiveView();
-			if (view) {
-				const editor = this.getCodeMirror(view);
-                this.initActiveLeafChange(editor.state.vim);
-				if (editor) {
-					editor.off('vim-mode-change', this.onVimModeChanged);
-					editor.on('vim-mode-change', this.onVimModeChanged);
-				}
-			}
-		});
-
-
-		// This adds a settings tab so the user can configure various aspects of the plugin
+		this.currentInsertIM = this.defaultIM;
 		this.addSettingTab(new SampleSettingTab(this.app, this));
 
-		console.debug("VimIm::OS type: " + os.type());
-		this.isWinPlatform = os.type() == 'Windows_NT';
+		const { workspace } = this.app;
+		this.registerEvent(workspace.on('active-leaf-change', this.syncActiveEditor));
+		workspace.onLayoutReady(this.syncActiveEditor);
+	}
 
-		this.currentInsertIM = this.isWinPlatform ? this.settings.windowsDefaultIM : this.settings.defaultIM;
+	private get defaultIM() {
+		return process.platform === 'win32' ? this.settings.windowsDefaultIM : this.settings.defaultIM;
+	}
 
-		if (this.isWinPlatform) {
-			console.debug("VimIm Use Windows config");
+	private syncActiveEditor = () => {
+		if (this.unloaded) return;
+		const view = this.app.workspace.getActiveViewOfType(MarkdownView);
+		// Obsidian exposes Vim events through its internal CodeMirror adapter.
+		const editor: VimEditor | undefined = view?.getMode() === 'source'
+			? (view as any).sourceMode?.cmEditor?.cm?.cm
+			: undefined;
+		if (editor !== this.editor) {
+			this.editor?.off('vim-mode-change', this.onVimModeChanged);
+			this.editor = editor;
+			editor?.on('vim-mode-change', this.onVimModeChanged);
 		}
-	}
-
-	private getActiveView(): MarkdownView {
-		return this.app.workspace.getActiveViewOfType(MarkdownView);
-	}
-
-	private getCodeMirror(view: MarkdownView): CodeMirror.Editor {
-		// For CM6 this actually returns an instance of the object named CodeMirror from cm_adapter of codemirror_vim
-		return (view as any).sourceMode?.cmEditor?.cm?.cm;
-	}
-
-	async switchToInsert() {
-		const { exec } = require('child_process');
-		let switchToInsert: string;
-		if (this.currentInsertIM) {
-			switchToInsert = this.isWinPlatform ?
-				this.settings.windowsSwitchCmd.replace(/{im}/, this.currentInsertIM) :
-				this.settings.switchCmd.replace(/{im}/, this.currentInsertIM);
-		}
-
-		console.debug("change to insert");
-		if (typeof switchToInsert != 'undefined' && switchToInsert) {
-			exec(switchToInsert, (error: any, stdout: any, stderr: any) => {
-				if (error) {
-					console.error(`switch error: ${error}`);
-					return;
-				}
-				console.debug(`switch im: ${switchToInsert}`);
-			});
-		}
-
-		this.previousMode = "insert"
-	}
-
-	async switchToNormal() {
-        const { exec } = require('child_process');
-        console.debug("change to noInsert");
-        
-        //[0]: Obtian im in Insert Mode
-        if (this.previousMode != "normal")
-        {
-            const obtainc = this.isWinPlatform ?
-                this.settings.windowsObtainCmd : this.settings.obtainCmd;
-            
-            if (typeof obtainc != 'undefined' && obtainc) {
-                exec(obtainc, (error: any, stdout: any, stderr: any) => {
-                    if (error) {
-                        console.error(`obtain error: ${error}`);
-                        return;
-                    }
-                    this.currentInsertIM = stdout;
-                    console.debug(`obtain im: ${this.currentInsertIM}`);
-                });
-            }
-
-        }
-        
-        //[1]: Switch to default im
-        const switchFromInsert = this.isWinPlatform ?
-        this.settings.windowsSwitchCmd.replace(/{im}/, this.settings.windowsDefaultIM) :
-        this.settings.switchCmd.replace(/{im}/, this.settings.defaultIM);
-        if (typeof switchFromInsert != 'undefined' && switchFromInsert) {
-            exec(switchFromInsert, (error: any, stdout: any, stderr: any) => {
-                if (error) {
-                    console.error(`switch error: ${error}`);
-                    return;
-                }
-                console.debug(`switch im: ${switchFromInsert}`);
-            });
-        }
-
-        this.previousMode = "normal"
-	}
-
-    
-
-	async initActiveLeafChange(vimObj: any) {
-        if(vimObj.insertMode)
-        {
-            if (this.previousMode != "insert")this.switchToInsert();
-        }
-        else
-        {
-            this.switchToNormal();
-        }
-	}
-
-	onVimModeChanged = async (modeObj: any) => {
-		if (isEmpty(modeObj)) {
-			return;
-		}
-		switch (modeObj.mode) {
-			case "insert":
-				this.switchToInsert();
-				break;
-			default:
-				if (this.previousMode != "insert") {
-					break;
-				}
-				this.switchToNormal();
-				break;
+		const vim = editor?.state?.vim;
+		if (vim && !(vim.insertMode && this.previousMode === 'insert')) {
+			this.setMode(vim.insertMode ? 'insert' : 'normal');
 		}
 	};
 
+	private onVimModeChanged: ModeListener = ({ mode }) => {
+		if (!mode) return;
+		const next = mode === 'insert' ? 'insert' : 'normal';
+		if (next !== this.previousMode) this.setMode(next);
+	};
+
+	private setMode(mode: Mode) {
+		const rememberIM = mode === 'normal' && this.previousMode !== 'normal';
+		this.previousMode = mode;
+		// A fast return to Insert must wait for both the read and the switch to Normal.
+		this.pending = this.pending.then(async () => {
+			if (this.unloaded) return;
+			const windows = process.platform === 'win32';
+			const obtain = windows ? this.settings.windowsObtainCmd : this.settings.obtainCmd;
+			if (rememberIM && obtain) {
+				try {
+					const { stdout } = await runCommand(obtain);
+					this.currentInsertIM = stdout.trim() || this.currentInsertIM;
+				} catch (error) {
+					console.error('Vim IM Select could not read the input method', error);
+				}
+			}
+			const im = mode === 'insert' ? this.currentInsertIM : this.defaultIM;
+			const command = windows ? this.settings.windowsSwitchCmd : this.settings.switchCmd;
+			if (!this.unloaded && command && (mode === 'normal' || im)) {
+				await runCommand(command.replace('{im}', () => im));
+			}
+		}).catch(error => console.error('Vim IM Select could not switch the input method', error));
+	}
+
 	onunload() {
-		console.debug("onunload");
+		this.unloaded = true;
+		this.editor?.off('vim-mode-change', this.onVimModeChanged);
 	}
 
 	async loadSettings() {

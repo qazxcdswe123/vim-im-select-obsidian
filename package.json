@@ -1,11 +1,12 @@
 {
 	"name": "obsidian-vim-im-select",
-	"version": "0.2.1",
+	"version": "0.2.2",
 	"description": "Support auto select the apposite input method in different vim mode",
 	"main": "main.js",
 	"scripts": {
 		"dev": "node esbuild.config.mjs",
-		"build": "node esbuild.config.mjs production"
+		"build": "node esbuild.config.mjs production",
+		"test": "npm run build && node --test test/mode-switch.cjs"
 	},
 	"keywords": [],
 	"author": "",
